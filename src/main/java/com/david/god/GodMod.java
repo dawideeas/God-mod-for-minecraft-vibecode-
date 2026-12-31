@@ -44,6 +44,19 @@ public class GodMod implements ModInitializer {
     private final Map<UUID, Long> lastCall = new HashMap<>();
     private final Map<UUID, Long> lastMercy = new HashMap<>();
     private int ticks;
+    private boolean voiceOn = true;
+    private Process voice;
+    private String requestsLeft = "?", requestsMax = "?", minuteLeft = "?";
+    private String day = "";
+    private long tokensToday;
+    private static final String SPEAK = """
+        Add-Type -AssemblyName System.Speech
+        $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+        $v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -eq 'ru-RU' } | Select-Object -First 1
+        if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }
+        $t = [Security.SecurityElement]::Escape($env:GOD_TEXT)
+        $s.SpeakSsml("<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='ru-RU'><prosody pitch='x-low' rate='slow'>$t</prosody></speak>")
+        """;
 
     @Override
     public void onInitialize() {
@@ -53,7 +66,14 @@ public class GodMod implements ModInitializer {
         }));
         ServerMessageEvents.CHAT_MESSAGE.register((message, player, params) -> {
             String text = message.signedContent().trim();
-            if (!text.toLowerCase(Locale.ROOT).startsWith("бог")) return;
+            String word = text.toLowerCase(Locale.ROOT);
+            if (word.equals("лимит") || word.equals("лимиты")) { showLimits(player); return; }
+            if (word.equals("голос")) {
+                voiceOn = !voiceOn;
+                if (!voiceOn && voice != null) voice.destroy();
+                tell(player, "§7Голос бога " + (voiceOn ? "включён" : "выключен"));
+                return;
+            }
             long now = System.currentTimeMillis();
             if (now - lastCall.getOrDefault(player.getUUID(), 0L) < 3000) return;
             lastCall.put(player.getUUID(), now);
@@ -146,13 +166,20 @@ public class GodMod implements ModInitializer {
                 ServerPlayer p = server.getPlayerList().getPlayer(uuid);
                 if (p == null) return;
                 if (error != null) { tell(p, "§7Небеса молчат (нет связи)."); return; }
+                var headers = response.headers();
+                requestsLeft = headers.firstValue("x-ratelimit-remaining-requests").orElse(requestsLeft);
+                requestsMax = headers.firstValue("x-ratelimit-limit-requests").orElse(requestsMax);
+                minuteLeft = headers.firstValue("x-ratelimit-remaining-tokens").orElse(minuteLeft);
+                if (response.statusCode() == 429) { tell(p, "§7Бог устал: лимит исчерпан, подожди."); return; }
                 if (response.statusCode() != 200) { tell(p, "§7Небеса молчат (ошибка " + response.statusCode() + ")."); return; }
                 try {
                     String content = JsonParser.parseString(response.body()).getAsJsonObject()
                             .getAsJsonArray("choices").get(0).getAsJsonObject()
                             .getAsJsonObject("message").get("content").getAsString();
+                    countTokens(response.body());
                     JsonObject answer = JsonParser.parseString(content).getAsJsonObject();
                     tell(p, "§6[Бог] §e" + answer.get("say").getAsString());
+                    speak(answer.get("say").getAsString());
                     if (answer.has("commands")) {
                         int n = 0;
                         for (JsonElement c : answer.getAsJsonArray("commands")) {
@@ -169,6 +196,33 @@ public class GodMod implements ModInitializer {
                     tell(p, "§7Бог пробормотал что-то невнятное. Повтори.");
                 }
             }));
+    }
+
+    private void countTokens(String body) {
+        String today = java.time.LocalDate.now().toString();
+        if (!today.equals(day)) { day = today; tokensToday = 0; }
+        JsonObject o = JsonParser.parseString(body).getAsJsonObject();
+        if (o.has("usage")) tokensToday += o.getAsJsonObject("usage").get("total_tokens").getAsLong();
+    }
+
+    private void showLimits(ServerPlayer p) {
+        tell(p, "§7Запросов осталось на день: " + requestsLeft + " из " + requestsMax);
+        tell(p, "§7Токенов на эту минуту: " + minuteLeft);
+        tell(p, "§7Потрачено токенов сегодня с запуска игры: " + tokensToday + " (дневной лимит около 200000)");
+    }
+
+    private void speak(String text) {
+        if (!voiceOn || !System.getProperty("os.name").startsWith("Windows")) return;
+        try {
+            if (voice != null) voice.destroy();
+            String code = Base64.getEncoder().encodeToString(SPEAK.getBytes(StandardCharsets.UTF_16LE));
+            ProcessBuilder pb = new ProcessBuilder("powershell", "-NoProfile", "-EncodedCommand", code);
+            pb.environment().put("GOD_TEXT", text);
+            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD);
+            voice = pb.start();
+        } catch (Exception e) {
+            System.err.println("god voice: " + e);
+        }
     }
 
     private void run(MinecraftServer server, ServerPlayer p, String command) {
